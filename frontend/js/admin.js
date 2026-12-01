@@ -92,11 +92,19 @@ async function reviewClaim(claimId, action) {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ action, admin_id: reviewerId })
         });
+        const contentType = res.headers.get('content-type') || '';
+        if (!contentType.includes('application/json')) {
+            throw new Error('Non-JSON API response');
+        }
         const data = await res.json();
         if (res.ok && data.success) {
             showAlert(alertBox, 'success', `Claim #CLM-${claimId} has been marked as ${action}.`);
             loadPendingClaims();
             loadAdminItems();
+            return;
+        }
+        if (res.status >= 400 && res.status < 500) {
+            showAlert(alertBox, 'error', data.message || 'Unable to process claim review.');
             return;
         }
         throw new Error(data.message || 'Error executing review');
@@ -175,6 +183,10 @@ async function updateItemStatus(itemId, newStatus) {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ item_status: newStatus })
         });
+        const contentType = res.headers.get('content-type') || '';
+        if (!contentType.includes('application/json')) {
+            throw new Error('Non-JSON API response');
+        }
         const data = await res.json();
         if (res.ok && data.success) {
             showAlert(alertBox, 'success', `Item #ITM-${itemId} status updated to '${newStatus}'.`);
@@ -198,6 +210,10 @@ async function deleteItem(itemId) {
     const alertBox = document.getElementById('admin-alert');
     try {
         const res = await fetch(`${API_BASE}/items/${itemId}`, { method: 'DELETE' });
+        const contentType = res.headers.get('content-type') || '';
+        if (!contentType.includes('application/json')) {
+            throw new Error('Non-JSON API response');
+        }
         const data = await res.json();
         if (res.ok && data.success) {
             showAlert(alertBox, 'success', `Item #ITM-${itemId} successfully deleted.`);

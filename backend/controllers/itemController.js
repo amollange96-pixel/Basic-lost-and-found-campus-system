@@ -1,4 +1,14 @@
+const crypto = require('crypto');
 const db = require('../db');
+const { validateItemCreate, validateItemUpdate } = require('../dataops/validator');
+const { recordAudit, recordLineage } = require('../dataops/lineageLogger');
+const { logger } = require('../utils/logger');
+
+function parsePositiveInt(raw) {
+    const num = Number(raw);
+    if (!Number.isInteger(num) || num <= 0) return null;
+    return num;
+}
 
 // GET /api/items - Retrieve all items with search & filter support
 exports.getAllItems = async (req, res) => {
@@ -64,15 +74,23 @@ exports.getAllItems = async (req, res) => {
         const [rows] = await db.query(query, params);
         res.json({ success: true, count: rows.length, data: rows });
     } catch (error) {
-        console.error('Error fetching items:', error);
-        res.status(500).json({ success: false, message: 'Database error fetching items', error: error.message });
+        logger.error('Error fetching items', { error: error.message });
+        res.status(500).json({
+            success: false,
+            message: 'Database error fetching items',
+            error: error.message,
+        });
     }
 };
 
 // GET /api/items/:id - Retrieve single item with details
 exports.getItemById = async (req, res) => {
     try {
-        const { id } = req.params;
+        const itemId = parsePositiveInt(req.params.id);
+        if (!itemId) {
+            return res.status(400).json({ success: false, message: 'Invalid item ID' });
+        }
+
         const query = `
             SELECT 
                 I.item_id,
@@ -95,17 +113,17 @@ exports.getItemById = async (req, res) => {
             INNER JOIN Location L ON I.location_id = L.location_id
             WHERE I.item_id = ?
         `;
-        const [rows] = await db.query(query, [id]);
+        const [rows] = await db.query(query, [itemId]);
 
         if (rows.length === 0) {
             return res.status(404).json({ success: false, message: 'Item not found' });
         }
 
-        // Fetch claims for this item
-        const [claims] = await db.query(`
+        const [claims] = await db.query(
+            `
             SELECT 
                 C.claim_id,
-                C.claim_date,
+                DATE_FORMAT(C.claim_date, '%Y-%m-%d') AS claim_date,
                 C.claim_description,
                 C.claim_status,
                 S.name AS claimant_name
@@ -113,21 +131,46 @@ exports.getItemById = async (req, res) => {
             INNER JOIN Student S ON C.student_id = S.student_id
             WHERE C.item_id = ?
             ORDER BY C.claim_date DESC
-        `, [id]);
+        `,
+            [itemId]
+        );
 
-        res.json({ success: true, data: { ...rows[0], claims } });
+        return res.json({ success: true, data: { ...rows[0], claims } });
     } catch (error) {
-        res.status(500).json({ success: false, message: 'Error retrieving item', error: error.message });
+        logger.error('Error retrieving item', { error: error.message });
+        return res
+            .status(500)
+            .json({ success: false, message: 'Error retrieving item', error: error.message });
     }
 };
 
 // POST /api/items - Report a new Lost or Found item
 exports.createItem = async (req, res) => {
     try {
-        const { title, description, category, item_type, report_date, student_id, location_id } = req.body;
+        const validation = validateItemCreate(req.body);
+        if (!validation.valid) {
+            return res.status(400).json({
+                success: false,
+                message: validation.errors.join('; '),
+                errors: validation.errors,
+            });
+        }
 
-        if (!title || !category || !item_type || !student_id || !location_id) {
-            return res.status(400).json({ success: false, message: 'Missing required item fields' });
+        const { title, description, category, item_type, report_date, student_id, location_id } =
+            validation.value;
+
+        const [studentRows] = await db.query('SELECT student_id FROM Student WHERE student_id = ?', [
+            student_id,
+        ]);
+        if (studentRows.length === 0) {
+            return res.status(400).json({ success: false, message: 'Referenced student_id does not exist' });
+        }
+
+        const [locationRows] = await db.query('SELECT location_id FROM Location WHERE location_id = ?', [
+            location_id,
+        ]);
+        if (locationRows.length === 0) {
+            return res.status(400).json({ success: false, message: 'Referenced location_id does not exist' });
         }
 
         const date = report_date || new Date().toISOString().slice(0, 10);
@@ -144,27 +187,90 @@ exports.createItem = async (req, res) => {
             item_type,
             date,
             student_id,
-            location_id
+            location_id,
         ]);
 
-        res.status(201).json({
+        const checksum = crypto
+            .createHash('sha256')
+            .update(JSON.stringify({ title, category, item_type, date, student_id, location_id }))
+            .digest('hex');
+
+        await recordAudit(db, {
+            entityType: 'Item',
+            entityId: result.insertId,
+            action: 'CREATE',
+            actor: `student:${student_id}`,
+            afterState: {
+                title,
+                description,
+                category,
+                item_type,
+                item_status: 'OPEN',
+                report_date: date,
+                student_id,
+                location_id,
+            },
+        });
+        await recordLineage(db, {
+            pipelineRunId: `api-${Date.now()}`,
+            sourceSystem: 'rest_api_items',
+            targetTable: 'Item',
+            targetRecordId: result.insertId,
+            transformationSteps: ['joi_schema_validation', 'fk_verification'],
+            validationStatus: 'VALID',
+            checksum,
+        });
+
+        return res.status(201).json({
             success: true,
             message: 'Item reported successfully!',
-            itemId: result.insertId
+            itemId: result.insertId,
         });
     } catch (error) {
-        console.error('Error creating item:', error);
-        res.status(500).json({ success: false, message: 'Error reporting item', error: error.message });
+        logger.error('Error creating item', { error: error.message });
+        return res
+            .status(500)
+            .json({ success: false, message: 'Error reporting item', error: error.message });
     }
 };
 
 // PUT /api/items/:id - Update item status or details
 exports.updateItem = async (req, res) => {
     try {
-        const { id } = req.params;
-        const { title, description, category, item_status, location_id } = req.body;
+        const itemId = parsePositiveInt(req.params.id);
+        if (!itemId) {
+            return res.status(400).json({ success: false, message: 'Invalid item ID' });
+        }
 
-        const [result] = await db.query(`
+        const validation = validateItemUpdate(req.body);
+        if (!validation.valid) {
+            return res.status(400).json({
+                success: false,
+                message: validation.errors.join('; '),
+                errors: validation.errors,
+            });
+        }
+
+        const [existingRows] = await db.query('SELECT * FROM Item WHERE item_id = ?', [itemId]);
+        if (existingRows.length === 0) {
+            return res.status(404).json({ success: false, message: 'Item not found' });
+        }
+
+        const { title, description, category, item_status, location_id } = validation.value;
+
+        if (location_id !== undefined) {
+            const [locRows] = await db.query('SELECT location_id FROM Location WHERE location_id = ?', [
+                location_id,
+            ]);
+            if (locRows.length === 0) {
+                return res
+                    .status(400)
+                    .json({ success: false, message: 'Referenced location_id does not exist' });
+            }
+        }
+
+        await db.query(
+            `
             UPDATE Item
             SET 
                 title = COALESCE(?, title),
@@ -173,31 +279,61 @@ exports.updateItem = async (req, res) => {
                 item_status = COALESCE(?, item_status),
                 location_id = COALESCE(?, location_id)
             WHERE item_id = ?
-        `, [title, description, category, item_status, location_id, id]);
+        `,
+            [
+                title ?? null,
+                description ?? null,
+                category ?? null,
+                item_status ?? null,
+                location_id ?? null,
+                itemId,
+            ]
+        );
 
-        if (result.affectedRows === 0) {
-            return res.status(404).json({ success: false, message: 'Item not found' });
-        }
+        const [updatedRows] = await db.query('SELECT * FROM Item WHERE item_id = ?', [itemId]);
+        await recordAudit(db, {
+            entityType: 'Item',
+            entityId: itemId,
+            action: 'UPDATE',
+            actor: 'admin_or_api',
+            beforeState: existingRows[0],
+            afterState: updatedRows[0],
+        });
 
-        res.json({ success: true, message: 'Item updated successfully' });
+        return res.json({ success: true, message: 'Item updated successfully' });
     } catch (error) {
-        res.status(500).json({ success: false, message: 'Error updating item', error: error.message });
+        logger.error('Error updating item', { error: error.message });
+        return res.status(500).json({ success: false, message: 'Error updating item', error: error.message });
     }
 };
 
 // DELETE /api/items/:id - Remove invalid item report
 exports.deleteItem = async (req, res) => {
     try {
-        const { id } = req.params;
-        const [result] = await db.query('DELETE FROM Item WHERE item_id = ?', [id]);
+        const itemId = parsePositiveInt(req.params.id);
+        if (!itemId) {
+            return res.status(400).json({ success: false, message: 'Invalid item ID' });
+        }
 
-        if (result.affectedRows === 0) {
+        const [existingRows] = await db.query('SELECT * FROM Item WHERE item_id = ?', [itemId]);
+        if (existingRows.length === 0) {
             return res.status(404).json({ success: false, message: 'Item not found' });
         }
 
-        res.json({ success: true, message: 'Item deleted successfully' });
+        await db.query('DELETE FROM Item WHERE item_id = ?', [itemId]);
+
+        await recordAudit(db, {
+            entityType: 'Item',
+            entityId: itemId,
+            action: 'DELETE',
+            actor: 'admin_or_api',
+            beforeState: existingRows[0],
+        });
+
+        return res.json({ success: true, message: 'Item deleted successfully' });
     } catch (error) {
-        res.status(500).json({ success: false, message: 'Error deleting item', error: error.message });
+        logger.error('Error deleting item', { error: error.message });
+        return res.status(500).json({ success: false, message: 'Error deleting item', error: error.message });
     }
 };
 
@@ -206,7 +342,6 @@ exports.getSmartMatches = async (req, res) => {
     try {
         const { category, title, item_type } = req.query;
 
-        // If item is LOST, look for FOUND items (and vice-versa)
         const oppositeType = item_type === 'LOST' ? 'FOUND' : 'LOST';
 
         let query = `
@@ -231,12 +366,11 @@ exports.getSmartMatches = async (req, res) => {
         }
 
         if (title) {
-            // Check word matching
-            const words = title.trim().split(/\s+/).slice(0, 3);
+            const words = title.trim().split(/\s+/).filter(Boolean).slice(0, 3);
             if (words.length > 0) {
                 const likeClauses = words.map(() => `(I.title LIKE ? OR I.description LIKE ?)`).join(' OR ');
                 query += ` AND (${likeClauses})`;
-                words.forEach(w => params.push(`%${w}%`, `%${w}%`));
+                words.forEach((w) => params.push(`%${w}%`, `%${w}%`));
             }
         }
 
@@ -245,6 +379,7 @@ exports.getSmartMatches = async (req, res) => {
         const [matches] = await db.query(query, params);
         res.json({ success: true, count: matches.length, matches });
     } catch (error) {
+        logger.error('Error finding smart matches', { error: error.message });
         res.status(500).json({ success: false, message: 'Error finding matches', error: error.message });
     }
 };
@@ -255,6 +390,7 @@ exports.getLocations = async (req, res) => {
         const [rows] = await db.query('SELECT * FROM Location ORDER BY location_name ASC');
         res.json({ success: true, data: rows });
     } catch (error) {
+        logger.error('Error fetching locations', { error: error.message });
         res.status(500).json({ success: false, message: 'Error fetching locations', error: error.message });
     }
 };
@@ -262,10 +398,12 @@ exports.getLocations = async (req, res) => {
 // GET /api/items/meta/students - List students
 exports.getStudents = async (req, res) => {
     try {
-        const [rows] = await db.query('SELECT student_id, name, email, department FROM Student ORDER BY name ASC');
+        const [rows] = await db.query(
+            'SELECT student_id, name, email, department FROM Student ORDER BY name ASC'
+        );
         res.json({ success: true, data: rows });
     } catch (error) {
+        logger.error('Error fetching students', { error: error.message });
         res.status(500).json({ success: false, message: 'Error fetching students', error: error.message });
     }
 };
-

@@ -145,6 +145,17 @@ def init_db():
     conn.commit()
     conn.close()
 
+def get_db_connection():
+    conn = sqlite3.connect(DB_FILE)
+    conn.execute('PRAGMA foreign_keys = ON')
+    return conn
+
+
+class ReusableTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
 class CampusRequestHandler(http.server.SimpleHTTPRequestHandler):
     def end_headers(self):
         # Enable CORS
@@ -165,22 +176,31 @@ class CampusRequestHandler(http.server.SimpleHTTPRequestHandler):
         if path.startswith('/api/'):
             self.handle_api_get(path, query)
         else:
-            # Serve frontend files
-            target_path = path.lstrip('/')
+            # Serve frontend files safely
+            target_path = urllib.parse.unquote(path.lstrip('/'))
             if not target_path or target_path == '':
                 target_path = 'index.html'
 
-            file_path = os.path.join(FRONTEND_DIR, target_path)
-            if os.path.exists(file_path) and os.path.isfile(file_path):
+            frontend_root = os.path.abspath(FRONTEND_DIR)
+            file_path = os.path.abspath(os.path.join(frontend_root, target_path))
+            if (
+                os.path.commonpath([frontend_root, file_path]) == frontend_root
+                and os.path.exists(file_path)
+                and os.path.isfile(file_path)
+            ):
                 self.serve_static_file(file_path)
             else:
                 # Default to index.html for SPA routes
-                self.serve_static_file(os.path.join(FRONTEND_DIR, 'index.html'))
+                self.serve_static_file(os.path.join(frontend_root, 'index.html'))
 
     def do_POST(self):
         url = urllib.parse.urlparse(self.path)
         path = url.path
-        body = self.read_json_body()
+        try:
+            body = self.read_json_body()
+        except ValueError:
+            self.send_json({'success': False, 'message': 'Invalid JSON payload'}, 400)
+            return
 
         if path == '/api/items':
             self.create_item(body)
@@ -192,15 +212,24 @@ class CampusRequestHandler(http.server.SimpleHTTPRequestHandler):
     def do_PUT(self):
         url = urllib.parse.urlparse(self.path)
         path = url.path
-        body = self.read_json_body()
+        try:
+            body = self.read_json_body()
+        except ValueError:
+            self.send_json({'success': False, 'message': 'Invalid JSON payload'}, 400)
+            return
 
         if path.startswith('/api/claims/') and path.endswith('/review'):
             parts = path.split('/')
-            claim_id = int(parts[3])
-            self.review_claim(claim_id, body)
+            if len(parts) < 4 or not parts[3].isdigit():
+                self.send_json({'success': False, 'message': 'Invalid claim ID'}, 400)
+                return
+            self.review_claim(int(parts[3]), body)
         elif path.startswith('/api/items/'):
-            item_id = int(path.split('/')[-1])
-            self.update_item(item_id, body)
+            raw_id = path.split('/')[-1]
+            if not raw_id.isdigit():
+                self.send_json({'success': False, 'message': 'Invalid item ID'}, 400)
+                return
+            self.update_item(int(raw_id), body)
         else:
             self.send_json({'success': False, 'message': 'Endpoint not found'}, 404)
 
@@ -209,8 +238,11 @@ class CampusRequestHandler(http.server.SimpleHTTPRequestHandler):
         path = url.path
 
         if path.startswith('/api/items/'):
-            item_id = int(path.split('/')[-1])
-            self.delete_item(item_id)
+            raw_id = path.split('/')[-1]
+            if not raw_id.isdigit():
+                self.send_json({'success': False, 'message': 'Invalid item ID'}, 400)
+                return
+            self.delete_item(int(raw_id))
         else:
             self.send_json({'success': False, 'message': 'Endpoint not found'}, 404)
 
@@ -254,9 +286,20 @@ class CampusRequestHandler(http.server.SimpleHTTPRequestHandler):
 
     # ------------------ API HANDLERS ------------------
     def handle_api_get(self, path, query):
-        conn = sqlite3.connect(DB_FILE)
+        conn = get_db_connection()
         conn.row_factory = sqlite3.Row
         c = conn.cursor()
+
+        if path == '/api/health':
+            c.execute('SELECT 1')
+            conn.close()
+            self.send_json({
+                'success': True,
+                'status': 'Online',
+                'database': 'sqlite',
+                'timestamp': str(date.today()),
+            })
+            return
 
         if path == '/api/dashboard':
             # Dashboard aggregate stats
@@ -404,73 +447,149 @@ class CampusRequestHandler(http.server.SimpleHTTPRequestHandler):
             if cat:
                 sql += ' AND I.category = ?'
                 params.append(cat)
+            if title and title.strip():
+                words = [w for w in title.strip().split() if w][:3]
+                if words:
+                    clauses = ' OR '.join(['(I.title LIKE ? OR I.description LIKE ?)' for _ in words])
+                    sql += f' AND ({clauses})'
+                    for w in words:
+                        params.extend([f'%{w}%', f'%{w}%'])
             sql += ' ORDER BY I.report_date DESC LIMIT 5'
 
             c.execute(sql, params)
             matches = [dict(r) for r in c.fetchall()]
             conn.close()
-            self.send_json({'success': True, 'matches': matches})
+            self.send_json({'success': True, 'count': len(matches), 'matches': matches})
+
+        elif path.startswith('/api/items/'):
+            raw_id = path.split('/')[-1]
+            if not raw_id.isdigit():
+                conn.close()
+                self.send_json({'success': False, 'message': 'Invalid item ID'}, 400)
+                return
+            item_id = int(raw_id)
+            c.execute('''
+                SELECT
+                    I.item_id, I.title, I.description, I.category, I.item_type, I.item_status, I.report_date,
+                    S.student_id, S.name AS reporter_name, S.email AS reporter_email, S.department AS reporter_department,
+                    L.location_id, L.location_name, L.building, L.floor
+                FROM Item I
+                INNER JOIN Student S ON I.student_id = S.student_id
+                INNER JOIN Location L ON I.location_id = L.location_id
+                WHERE I.item_id = ?
+            ''', (item_id,))
+            row = c.fetchone()
+            if not row:
+                conn.close()
+                self.send_json({'success': False, 'message': 'Item not found'}, 404)
+                return
+            c.execute('''
+                SELECT C.claim_id, C.claim_date, C.claim_description, C.claim_status, S.name AS claimant_name
+                FROM Claim C
+                INNER JOIN Student S ON C.student_id = S.student_id
+                WHERE C.item_id = ?
+                ORDER BY C.claim_date DESC
+            ''', (item_id,))
+            claims = [dict(r) for r in c.fetchall()]
+            item_data = dict(row)
+            item_data['claims'] = claims
+            conn.close()
+            self.send_json({'success': True, 'data': item_data})
         else:
             conn.close()
             self.send_json({'success': False, 'message': 'Unknown API endpoint'}, 404)
 
     def create_item(self, body):
-        conn = sqlite3.connect(DB_FILE)
+        conn = get_db_connection()
         c = conn.cursor()
-        t = body.get('title')
-        cat = body.get('category')
+        t = (body.get('title') or '').strip()
+        cat = (body.get('category') or '').strip()
         itype = body.get('item_type')
         sid = body.get('student_id')
         lid = body.get('location_id')
-        desc = body.get('description', '')
-        rdate = body.get('report_date', str(date.today()))
+        desc = (body.get('description') or '').strip()
+        rdate = body.get('report_date') or str(date.today())
 
-        if not t or not cat or not itype or not sid or not lid:
+        if not t or not cat or itype not in ('LOST', 'FOUND') or not sid or not lid:
             conn.close()
-            self.send_json({'success': False, 'message': 'Missing fields'}, 400)
+            self.send_json({'success': False, 'message': 'Missing or invalid required item fields'}, 400)
             return
 
-        c.execute('''
-            INSERT INTO Item (title, description, category, item_type, item_status, report_date, student_id, location_id)
-            VALUES (?, ?, ?, ?, 'OPEN', ?, ?, ?)
-        ''', (t, desc, cat, itype, rdate, sid, lid))
-        conn.commit()
-        item_id = c.lastrowid
-        conn.close()
-        self.send_json({'success': True, 'message': 'Item created successfully', 'itemId': item_id}, 201)
+        try:
+            c.execute('''
+                INSERT INTO Item (title, description, category, item_type, item_status, report_date, student_id, location_id)
+                VALUES (?, ?, ?, ?, 'OPEN', ?, ?, ?)
+            ''', (t, desc, cat, itype, rdate, int(sid), int(lid)))
+            conn.commit()
+            item_id = c.lastrowid
+            conn.close()
+            self.send_json({'success': True, 'message': 'Item created successfully', 'itemId': item_id}, 201)
+        except sqlite3.IntegrityError as e:
+            conn.rollback()
+            conn.close()
+            self.send_json({'success': False, 'message': f'Invalid reference or constraint error: {e}'}, 400)
 
     def create_claim(self, body):
-        conn = sqlite3.connect(DB_FILE)
+        conn = get_db_connection()
         c = conn.cursor()
         item_id = body.get('item_id')
         student_id = body.get('student_id')
-        desc = body.get('claim_description')
-        cdate = body.get('claim_date', str(date.today()))
+        desc = (body.get('claim_description') or '').strip()
+        cdate = body.get('claim_date') or str(date.today())
 
-        c.execute('''
-            INSERT INTO Claim (item_id, student_id, claim_date, claim_description, claim_status)
-            VALUES (?, ?, ?, ?, 'PENDING')
-        ''', (item_id, student_id, cdate, desc))
-        conn.commit()
-        cid = c.lastrowid
-        conn.close()
-        self.send_json({'success': True, 'message': 'Claim submitted successfully', 'claimId': cid}, 201)
+        if not item_id or not student_id or not desc:
+            conn.close()
+            self.send_json({'success': False, 'message': 'Missing required claim details'}, 400)
+            return
+
+        c.execute('SELECT item_id, item_status FROM Item WHERE item_id = ?', (int(item_id),))
+        item = c.fetchone()
+        if not item:
+            conn.close()
+            self.send_json({'success': False, 'message': 'Selected item does not exist'}, 404)
+            return
+        if item[1] != 'OPEN':
+            conn.close()
+            self.send_json({'success': False, 'message': f'Cannot submit claim for item with status {item[1]}'}, 400)
+            return
+
+        try:
+            c.execute('''
+                INSERT INTO Claim (item_id, student_id, claim_date, claim_description, claim_status)
+                VALUES (?, ?, ?, ?, 'PENDING')
+            ''', (int(item_id), int(student_id), cdate, desc))
+            conn.commit()
+            cid = c.lastrowid
+            conn.close()
+            self.send_json({'success': True, 'message': 'Claim submitted successfully', 'claimId': cid}, 201)
+        except sqlite3.IntegrityError as e:
+            conn.rollback()
+            conn.close()
+            self.send_json({'success': False, 'message': f'Invalid reference or constraint error: {e}'}, 400)
 
     def review_claim(self, claim_id, body):
-        conn = sqlite3.connect(DB_FILE)
+        action = body.get('action')
+        if action not in ('APPROVED', 'REJECTED'):
+            self.send_json({'success': False, 'message': 'Action must be APPROVED or REJECTED'}, 400)
+            return
+
+        conn = get_db_connection()
         c = conn.cursor()
-        action = body.get('action') # APPROVED / REJECTED
         admin_id = body.get('admin_id', 1)
 
         try:
-            # Transaction (TCL)
-            c.execute('BEGIN TRANSACTION')
-            c.execute('SELECT item_id FROM Claim WHERE claim_id = ?', (claim_id,))
+            c.execute('BEGIN IMMEDIATE')
+            c.execute('SELECT item_id, claim_status FROM Claim WHERE claim_id = ?', (claim_id,))
             row = c.fetchone()
             if not row:
                 conn.rollback()
                 conn.close()
                 self.send_json({'success': False, 'message': 'Claim not found'}, 404)
+                return
+            if row[1] != 'PENDING':
+                conn.rollback()
+                conn.close()
+                self.send_json({'success': False, 'message': f'Claim already {row[1]}'}, 409)
                 return
 
             item_id = row[0]
@@ -488,27 +607,55 @@ class CampusRequestHandler(http.server.SimpleHTTPRequestHandler):
             self.send_json({'success': False, 'message': str(e)}, 500)
 
     def update_item(self, item_id, body):
-        conn = sqlite3.connect(DB_FILE)
+        conn = get_db_connection()
         c = conn.cursor()
         new_status = body.get('item_status')
-        if new_status:
-            c.execute('UPDATE Item SET item_status = ? WHERE item_id = ?', (new_status, item_id))
-            conn.commit()
+        if new_status and new_status not in ('OPEN', 'CLAIMED', 'RETURNED', 'CLOSED'):
+            conn.close()
+            self.send_json({'success': False, 'message': 'Invalid item_status'}, 400)
+            return
+
+        c.execute('''
+            UPDATE Item
+            SET
+                title = COALESCE(?, title),
+                description = COALESCE(?, description),
+                category = COALESCE(?, category),
+                item_status = COALESCE(?, item_status),
+                location_id = COALESCE(?, location_id)
+            WHERE item_id = ?
+        ''', (
+            body.get('title'),
+            body.get('description'),
+            body.get('category'),
+            new_status,
+            body.get('location_id'),
+            item_id,
+        ))
+        conn.commit()
+        updated = c.rowcount
         conn.close()
+        if updated == 0:
+            self.send_json({'success': False, 'message': 'Item not found'}, 404)
+            return
         self.send_json({'success': True, 'message': 'Item updated'})
 
     def delete_item(self, item_id):
-        conn = sqlite3.connect(DB_FILE)
+        conn = get_db_connection()
         c = conn.cursor()
         c.execute('DELETE FROM Item WHERE item_id = ?', (item_id,))
         conn.commit()
+        deleted = c.rowcount
         conn.close()
+        if deleted == 0:
+            self.send_json({'success': False, 'message': 'Item not found'}, 404)
+            return
         self.send_json({'success': True, 'message': 'Item deleted'})
 
 def run_server():
     init_db()
     server_address = ('', PORT)
-    httpd = socketserver.TCPServer(server_address, CampusRequestHandler)
+    httpd = ReusableTCPServer(server_address, CampusRequestHandler)
     print("================================================================")
     print(f"🚀 CAMPUS LOST & FOUND BACKEND SERVER IS ONLINE!")
     print(f"📡 Serving at: http://localhost:{PORT}")

@@ -1,0 +1,14 @@
+node_modules/
+.git/
+.github/
+coverage/
+logs/
+backups/
+reports/
+.env
+*.log
+database/*.sqlite3*
+tests/
+docs/
+*.md
+!README.md

@@ -1,115 +1,83 @@
-# Smart Campus Lost & Found Management System (DBMS Project)
+# Smart Campus Lost & Found Management System
 
-A full-stack Database Management System (DBMS) project built with **MySQL**, **Node.js (Express)**, and **HTML/CSS/JavaScript**.
-
----
-
-## 📁 Project Structure
+A production-ready full-stack **Smart Campus Lost & Found Management System** enhanced with **DevOps**, **DataOps**, **Automated Testing**, **Containerization**, and **Observability (Winston + Prometheus + Grafana)** — while preserving the original frontend design, core REST APIs, and existing database records.
 
 ```text
-CampusLostFound/
-│
-├── frontend/
-│   ├── index.html          # Dashboard with real-time statistics
-│   ├── report.html         # Report lost/found items with smart match
-│   ├── browse.html         # Search & filter items + submit claims modal
-│   ├── claims.html         # Track ownership claims
-│   ├── admin.html          # Admin portal for claim verification & item status
-│   │
-│   ├── css/
-│   │   └── style.css       # Responsive styling
-│   │
-│   └── js/
-│       ├── dashboard.js    # Dashboard API calls & rendering
-│       ├── items.js        # Item submission, browsing & claiming
-│       ├── claims.js       # Claims tracking & join queries
-│       └── admin.js        # Admin transactions & status updates
-│
-├── backend/
-│   ├── server.js           # Express application entry point
-│   ├── db.js               # MySQL connection pool configuration
-│   │
-│   ├── routes/
-│   │   ├── items.js        # Item API endpoints
-│   │   ├── claims.js       # Claim API endpoints
-│   │   └── dashboard.js    # Statistics & aggregate endpoints
-│   │
-│   └── controllers/
-│       ├── itemController.js   # Items business logic & SQL operations
-│       └── claimController.js  # Claims verification & TCL transactions
-│
-├── database/
-│   ├── schema.sql          # DDL commands: database, tables, constraints, indexes
-│   ├── sample_data.sql     # DML commands: students, locations, admins, items, claims
-│   └── queries.sql         # Comprehensive DDL, DML, DQL, Joins, Subqueries, DCL, TCL
-│
-├── .env.example            # Sample environment variables
-├── package.json            # Node.js dependencies & scripts
-└── README.md               # Complete documentation
+GitHub -> GitHub Actions (Lint + Format + Jest/Supertest + MySQL Integration + Security Scan)
+       -> Docker & Docker Compose (App + MySQL 8.0 + Prometheus + Grafana)
+       -> DataOps Pipeline (ETVL + Joi Validation + Quality Reports + Migrations + Audit/Lineage + Backups)
 ```
 
 ---
 
-## 🚀 Quick Setup Instructions
+## Architecture Overview
 
-### Step 1: Database Setup (MySQL)
-1. Open **MySQL Workbench**, **phpMyAdmin (XAMPP)**, or the MySQL command line:
-   ```bash
-   mysql -u root -p
-   ```
-2. Run the `database/schema.sql` file to create the database and tables:
-   ```sql
-   source database/schema.sql;
-   ```
-3. Run the `database/sample_data.sql` file to load sample data:
-   ```sql
-   source database/sample_data.sql;
-   ```
+- **Frontend (`frontend/`)**: HTML5, CSS3, and ES6 JavaScript (`index.html`, `report.html`, `browse.html`, `claims.html`, `admin.html`) served directly by the backend with offline fallback support.
+- **Primary Backend (`backend/app.js`, `backend/server.js`)**: Node.js + Express REST API with Helmet security headers, gzip compression, Winston structured logging, Prometheus `/metrics`, `/api/health` readiness checks, and dual-dialect database support (`mysql` via `mysql2` for Docker/production and `sqlite` via built-in `node:sqlite` for zero-setup local dev/testing).
+- **Legacy Local Fallback (`backend/server.py`, `start_server.bat`)**: Preserved Python `http.server` + SQLite runner with bug fixes applied.
+- **Database (`database/`)**: Normalized 3NF relational schema (`Student`, `Location`, `Admin`, `Item`, `Claim`) plus versioned DataOps tables (`schema_migrations`, `AuditLog`, `DataLineage`, `DataQualityReport`, `QuarantineRecord`).
+- **Monitoring (`monitoring/`)**: Prometheus scrape config + alert rules + auto-provisioned Grafana datasource and observability dashboard.
 
-### Step 2: Backend Setup (Node.js)
-1. Open terminal inside `CampusLostFound`:
+For deep dives, see:
+- [Project Architecture & Bug Fixes](docs/ARCHITECTURE.md)
+- [DevOps & CI/CD Pipeline](docs/DEVOPS_CICD.md)
+- [DataOps Pipeline, Quality & Backups](docs/DATAOPS_PIPELINE.md)
+- [Monitoring & Production Deployment](docs/MONITORING_AND_DEPLOYMENT.md)
+
+---
+
+## Quick Start
+
+### Option A: Full Docker Compose Stack (App + MySQL 8.0 + Prometheus + Grafana)
+
+1. Copy environment variables:
    ```bash
-   cd CampusLostFound
+   cp .env.example .env
    ```
-2. Install dependencies:
+2. Start the entire stack:
+   ```bash
+   docker-compose up -d --build
+   ```
+3. Access services:
+   - **Web Application**: http://localhost:5000
+   - **Health Check**: http://localhost:5000/api/health
+   - **Prometheus Metrics**: http://localhost:5000/metrics
+   - **Prometheus UI**: http://localhost:9090
+   - **Grafana UI**: http://localhost:3000 (default credentials: `admin` / `admin123`)
+
+### Option B: Local Node.js Mode (using existing SQLite database)
+
+1. Install dependencies:
    ```bash
    npm install
    ```
-3. Configure your database connection in `.env`:
-   ```env
-   PORT=5000
-   DB_HOST=localhost
-   DB_PORT=3306
-   DB_USER=root
-   DB_PASSWORD=your_password
-   DB_NAME=campus_lost_found
-   ```
-4. Start the server:
+2. Run migrations, quality check, and start server with SQLite:
    ```bash
-   npm start
+   # PowerShell
+   $env:DB_CLIENT="sqlite"; npm run db:migrate; npm start
    ```
-5. Open your browser and navigate to:
+   ```bash
+   # Bash / Linux / macOS
+   DB_CLIENT=sqlite npm run db:migrate && DB_CLIENT=sqlite npm start
    ```
-   http://localhost:5000
-   ```
-
-*(Note: The frontend also includes a built-in fallback demo mode, so you can test the interface by opening `frontend/index.html` directly in any web browser.)*
 
 ---
 
-## 🗄️ Relational Database Schema & Entities
+## Key Commands
 
-1. **Student** (`student_id` PK, `name`, `email` UK, `department`, `year_of_study`)
-2. **Location** (`location_id` PK, `location_name` UK, `building`, `floor`)
-3. **Admin** (`admin_id` PK, `admin_name`, `email` UK, `password_hash`)
-4. **Item** (`item_id` PK, `title`, `description`, `category`, `item_type`, `item_status`, `report_date`, `student_id` FK, `location_id` FK)
-5. **Claim** (`claim_id` PK, `item_id` FK, `student_id` FK, `claim_date`, `claim_description`, `claim_status`, `reviewed_by` FK)
-
----
-
-## 📐 Normalization
-
-- **1NF (First Normal Form):** Every cell contains single, atomic values. Repeating groups like listing multiple lost items in a single cell have been separated into foreign key-linked individual records in the `Item` table.
-- **2NF (Second Normal Form):** All tables have single-attribute primary keys (`student_id`, `location_id`, `admin_id`, `item_id`, `claim_id`). Therefore, no partial dependencies exist on a composite key.
-- **3NF (Third Normal Form):** All non-key attributes are strictly dependent only on the primary key. For instance, location attributes (`building`, `floor`) are not stored redundantly in `Item`; instead, only the foreign key `location_id` is maintained, removing transitive dependencies (`item_id -> location_id -> building`).
-
+| Purpose | Command |
+|---|---|
+| Start production server | `npm start` |
+| Start development server | `npm run dev` |
+| Run Jest + Supertest suite | `npm test` |
+| Run tests with coverage | `npm run test:coverage` |
+| Run ESLint check | `npm run lint` |
+| Check / fix Prettier formatting | `npm run format:check` / `npm run format` |
+| Run dependency security scan | `npm run security:scan` |
+| Apply DB migrations / check status | `npm run db:migrate` / `npm run db:migrate:status` |
+| Run DataOps ETVL pipeline | `npm run dataops:etl` |
+| Generate Data Quality report | `npm run dataops:quality` |
+| Create verified DB backup | `npm run db:backup` |
+| Restore DB backup (`--confirm` required) | `node scripts/restore.js <backupDir> --confirm` |
+| Start Docker stack (dev) | `docker-compose up -d --build` |
+| Start Docker stack (production) | `docker-compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build` |

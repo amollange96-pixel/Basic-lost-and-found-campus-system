@@ -36,8 +36,10 @@ const SAMPLE_ITEMS = [
     { item_id: 10, title: 'Apple AirPods Pro 2nd Gen Case', description: 'White charging case with engraving "AJ" and silicon clip', category: 'Electronics', item_type: 'LOST', item_status: 'CLAIMED', report_date: '2026-10-10', reporter_name: 'Aditya Joshi', location_name: 'Campus Cafeteria & Food Court', total_claims: 1 }
 ];
 
-// In-memory store for fallback offline manipulation
+// In-memory store for fallback offline manipulation and safe modal lookup
 let currentItems = [...SAMPLE_ITEMS];
+let renderedItemsById = new Map();
+let activeItemIdFilter = null;
 
 // Initialize Report Form
 document.addEventListener('DOMContentLoaded', () => {
@@ -152,6 +154,10 @@ async function handleReportSubmit(e) {
             body: JSON.stringify(payload)
         });
 
+        const contentType = response.headers.get('content-type') || '';
+        if (!contentType.includes('application/json')) {
+            throw new Error('Non-JSON API response');
+        }
         const data = await response.json();
 
         if (response.ok && data.success) {
@@ -159,6 +165,8 @@ async function handleReportSubmit(e) {
             document.getElementById('report-item-form').reset();
             document.getElementById('item-date').value = new Date().toISOString().slice(0, 10);
             document.getElementById('smart-match-container').style.display = 'none';
+        } else if (response.status >= 400 && response.status < 500) {
+            showAlert(alertBox, 'error', data.message || 'Validation failed. Please check your input.');
         } else {
             throw new Error(data.message || 'Error submitting report');
         }
@@ -179,6 +187,7 @@ async function handleReportSubmit(e) {
         showAlert(alertBox, 'success', `Item record submitted successfully! Reference ID: #${newId}`);
         document.getElementById('report-item-form').reset();
         document.getElementById('item-date').value = new Date().toISOString().slice(0, 10);
+        document.getElementById('smart-match-container').style.display = 'none';
     } finally {
         submitBtn.disabled = false;
         submitBtn.textContent = 'Submit Report';
@@ -189,24 +198,35 @@ async function handleReportSubmit(e) {
 async function initBrowsePage() {
     await populateDropdowns('filter-location', 'claim-student-id');
 
-    document.getElementById('btn-apply-filter').addEventListener('click', fetchBrowseItems);
+    document.getElementById('btn-apply-filter').addEventListener('click', () => {
+        activeItemIdFilter = null;
+        fetchBrowseItems();
+    });
     document.getElementById('btn-reset-filter').addEventListener('click', () => {
+        activeItemIdFilter = null;
         document.getElementById('filter-search').value = '';
         document.getElementById('filter-type').value = 'ALL';
         document.getElementById('filter-category').value = 'ALL';
         document.getElementById('filter-status').value = 'OPEN';
         document.getElementById('filter-location').value = 'ALL';
+        if (window.history && window.history.replaceState) {
+            window.history.replaceState({}, document.title, window.location.pathname);
+        }
         fetchBrowseItems();
     });
 
     document.getElementById('filter-search').addEventListener('keypress', (e) => {
-        if (e.key === 'Enter') fetchBrowseItems();
+        if (e.key === 'Enter') {
+            activeItemIdFilter = null;
+            fetchBrowseItems();
+        }
     });
 
     // Check URL parameters (e.g. ?id=5)
     const urlParams = new URLSearchParams(window.location.search);
     const searchId = urlParams.get('id');
     if (searchId) {
+        activeItemIdFilter = searchId;
         document.getElementById('filter-status').value = 'ALL';
     }
 
@@ -239,12 +259,17 @@ async function fetchBrowseItems() {
         if (!response.ok) throw new Error('Network error');
         const data = await response.json();
         if (data.success) {
-            renderBrowseTable(data.data);
+            let items = data.data;
+            if (activeItemIdFilter) {
+                items = items.filter(item => String(item.item_id) === String(activeItemIdFilter));
+            }
+            renderBrowseTable(items);
             return;
         }
     } catch (err) {
         console.warn('API unavailable, filtering client-side sample data:', err.message);
         let filtered = currentItems.filter(item => {
+            if (activeItemIdFilter && String(item.item_id) !== String(activeItemIdFilter)) return false;
             if (search && !item.title.toLowerCase().includes(search.toLowerCase()) && !item.description.toLowerCase().includes(search.toLowerCase())) return false;
             if (type !== 'ALL' && item.item_type !== type) return false;
             if (category !== 'ALL' && item.category !== category) return false;
@@ -259,11 +284,14 @@ async function fetchBrowseItems() {
 function renderBrowseTable(items) {
     const tbody = document.getElementById('items-table-body');
     document.getElementById('result-count').textContent = items.length;
+    renderedItemsById.clear();
 
     if (!items || items.length === 0) {
         tbody.innerHTML = `<tr><td colspan="8" class="empty-state">No matching items found. Try adjusting your query filters.</td></tr>`;
         return;
     }
+
+    items.forEach(item => renderedItemsById.set(Number(item.item_id), item));
 
     tbody.innerHTML = items.map(item => `
         <tr>
@@ -279,12 +307,18 @@ function renderBrowseTable(items) {
             <td><span class="badge badge-${item.item_status.toLowerCase()}">${item.item_status}</span></td>
             <td>
                 ${item.item_status === 'OPEN' 
-                    ? `<button class="btn btn-primary btn-sm" onclick="openClaimModal(${item.item_id}, '${escapeQuote(item.title)}', '${escapeQuote(item.location_name)}')">Claim This</button>`
+                    ? `<button class="btn btn-primary btn-sm" onclick="openClaimModalById(${Number(item.item_id)})">Claim This</button>`
                     : `<span style="font-size: 0.8rem; color: #94a3b8;">${item.item_status}</span>`
                 }
             </td>
         </tr>
     `).join('');
+}
+
+function openClaimModalById(itemId) {
+    const item = renderedItemsById.get(Number(itemId));
+    if (!item) return;
+    openClaimModal(item.item_id, item.title, item.location_name);
 }
 
 // Modal open/close for claim
@@ -326,10 +360,17 @@ async function handleClaimSubmit(e) {
             body: JSON.stringify(payload)
         });
 
+        const contentType = response.headers.get('content-type') || '';
+        if (!contentType.includes('application/json')) {
+            throw new Error('Non-JSON API response');
+        }
         const data = await response.json();
         if (response.ok && data.success) {
             closeClaimModal();
             showAlert(alertBox, 'success', `Claim submitted! (Claim ID: ${data.claimId}). Awaiting admin verification.`);
+        } else if (response.status >= 400 && response.status < 500) {
+            closeClaimModal();
+            showAlert(alertBox, 'error', data.message || 'Claim validation failed.');
         } else {
             throw new Error(data.message || 'Error submitting claim');
         }

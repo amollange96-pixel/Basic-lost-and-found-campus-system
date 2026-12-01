@@ -1,0 +1,56 @@
+groups:
+  - name: campus_lost_found_alerts
+    rules:
+      - alert: ApplicationDown
+        expr: up{job="campus-lost-found-app"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Campus Lost & Found API is unreachable"
+          description: "Prometheus cannot scrape /metrics from app:5000 for more than 1 minute."
+
+      - alert: DatabaseUnhealthy
+        expr: db_health_status == 0
+        for: 30s
+        labels:
+          severity: critical
+        annotations:
+          summary: "Database health check failing"
+          description: "The application reported db_health_status = 0."
+
+      - alert: HighHttpErrorRate
+        expr: |
+          (
+            sum(rate(http_errors_total{status_code=~"5.."}[5m]))
+            /
+            clamp_min(sum(rate(http_requests_total[5m])), 0.001)
+          ) > 0.05
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High 5xx error rate detected (>5%)"
+          description: "More than 5% of HTTP requests returned 5xx responses over the last 5 minutes."
+
+      - alert: HighApiLatencyP95
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum(rate(http_request_duration_seconds_bucket[5m])) by (le)
+          ) > 0.5
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "API P95 latency exceeds 500ms"
+          description: "95th percentile HTTP response latency exceeded 0.5s."
+
+      - alert: LowDataQualityScore
+        expr: dataops_quality_score < 85
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "DataOps quality score dropped below 85%"
+          description: "Latest DataOps quality report score is below the 85% threshold."

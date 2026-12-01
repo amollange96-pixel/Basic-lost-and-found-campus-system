@@ -1,4 +1,14 @@
+const crypto = require('crypto');
 const db = require('../db');
+const { validateClaimCreate, validateClaimReview } = require('../dataops/validator');
+const { recordAudit, recordLineage } = require('../dataops/lineageLogger');
+const { logger } = require('../utils/logger');
+
+function parsePositiveInt(raw) {
+    const num = Number(raw);
+    if (!Number.isInteger(num) || num <= 0) return null;
+    return num;
+}
 
 // GET /api/claims - Fetch all claims with joins
 exports.getAllClaims = async (req, res) => {
@@ -48,24 +58,48 @@ exports.getAllClaims = async (req, res) => {
         const [rows] = await db.query(query, params);
         res.json({ success: true, count: rows.length, data: rows });
     } catch (error) {
-        console.error('Error fetching claims:', error);
-        res.status(500).json({ success: false, message: 'Database error fetching claims', error: error.message });
+        logger.error('Error fetching claims', { error: error.message });
+        res.status(500).json({
+            success: false,
+            message: 'Database error fetching claims',
+            error: error.message,
+        });
     }
 };
 
 // POST /api/claims - Submit a new claim for an item
 exports.createClaim = async (req, res) => {
     try {
-        const { item_id, student_id, claim_description, claim_date } = req.body;
-
-        if (!item_id || !student_id || !claim_description) {
-            return res.status(400).json({ success: false, message: 'Missing required claim details' });
+        const validation = validateClaimCreate(req.body);
+        if (!validation.valid) {
+            return res.status(400).json({
+                success: false,
+                message: validation.errors.join('; '),
+                errors: validation.errors,
+            });
         }
 
-        // Check if item exists and is OPEN
-        const [items] = await db.query('SELECT item_id, item_status, title FROM Item WHERE item_id = ?', [item_id]);
+        const { item_id, student_id, claim_description, claim_date } = validation.value;
+
+        const [items] = await db.query('SELECT item_id, item_status, title FROM Item WHERE item_id = ?', [
+            item_id,
+        ]);
         if (items.length === 0) {
             return res.status(404).json({ success: false, message: 'Selected item does not exist' });
+        }
+
+        if (items[0].item_status !== 'OPEN') {
+            return res.status(400).json({
+                success: false,
+                message: `Cannot submit claim for item with status '${items[0].item_status}'`,
+            });
+        }
+
+        const [students] = await db.query('SELECT student_id FROM Student WHERE student_id = ?', [
+            student_id,
+        ]);
+        if (students.length === 0) {
+            return res.status(400).json({ success: false, message: 'Referenced student_id does not exist' });
         }
 
         const date = claim_date || new Date().toISOString().slice(0, 10);
@@ -77,37 +111,76 @@ exports.createClaim = async (req, res) => {
 
         const [result] = await db.query(insertQuery, [item_id, student_id, date, claim_description]);
 
-        res.status(201).json({
+        const checksum = crypto
+            .createHash('sha256')
+            .update(JSON.stringify({ item_id, student_id, date, claim_description }))
+            .digest('hex');
+
+        await recordAudit(db, {
+            entityType: 'Claim',
+            entityId: result.insertId,
+            action: 'CREATE',
+            actor: `student:${student_id}`,
+            afterState: { item_id, student_id, claim_date: date, claim_description, claim_status: 'PENDING' },
+        });
+        await recordLineage(db, {
+            pipelineRunId: `api-${Date.now()}`,
+            sourceSystem: 'rest_api_claims',
+            targetTable: 'Claim',
+            targetRecordId: result.insertId,
+            transformationSteps: ['joi_schema_validation', 'open_item_verification'],
+            validationStatus: 'VALID',
+            checksum,
+        });
+
+        return res.status(201).json({
             success: true,
             message: 'Claim submitted successfully and is pending admin verification.',
-            claimId: result.insertId
+            claimId: result.insertId,
         });
     } catch (error) {
-        console.error('Error submitting claim:', error);
-        res.status(500).json({ success: false, message: 'Database error submitting claim', error: error.message });
+        logger.error('Error submitting claim', { error: error.message });
+        return res
+            .status(500)
+            .json({ success: false, message: 'Database error submitting claim', error: error.message });
     }
 };
 
 // PUT /api/claims/:id/review - Admin Approve or Reject (Demonstrates TCL Transaction)
 exports.reviewClaim = async (req, res) => {
-    const connection = await db.getConnection();
+    const claimId = parsePositiveInt(req.params.id);
+    if (!claimId) {
+        return res.status(400).json({ success: false, message: 'Invalid claim ID' });
+    }
+
+    const validation = validateClaimReview(req.body);
+    if (!validation.valid) {
+        return res.status(400).json({
+            success: false,
+            message: validation.errors.join('; '),
+            errors: validation.errors,
+        });
+    }
+
+    const { action, admin_id: reviewerId } = validation.value;
+
+    let connection;
     try {
-        const { id } = req.params;
-        const { action, admin_id } = req.body; // action: 'APPROVED' or 'REJECTED'
+        connection = await db.getConnection();
 
-        if (!['APPROVED', 'REJECTED'].includes(action)) {
-            return res.status(400).json({ success: false, message: 'Action must be APPROVED or REJECTED' });
+        const [admins] = await connection.query('SELECT admin_id FROM Admin WHERE admin_id = ?', [
+            reviewerId,
+        ]);
+        if (admins.length === 0) {
+            return res.status(400).json({ success: false, message: 'Referenced admin_id does not exist' });
         }
-
-        const reviewerId = admin_id || 1;
 
         // --- TCL: START TRANSACTION ---
         await connection.beginTransaction();
 
-        // 1. Fetch current claim and associated item
         const [claimRows] = await connection.query(
             'SELECT claim_id, item_id, claim_status FROM Claim WHERE claim_id = ? FOR UPDATE',
-            [id]
+            [claimId]
         );
 
         if (claimRows.length === 0) {
@@ -115,43 +188,64 @@ exports.reviewClaim = async (req, res) => {
             return res.status(404).json({ success: false, message: 'Claim not found' });
         }
 
+        if (claimRows[0].claim_status !== 'PENDING') {
+            await connection.rollback();
+            return res.status(409).json({
+                success: false,
+                message: `Claim #${claimId} has already been ${claimRows[0].claim_status}`,
+            });
+        }
+
         const itemId = claimRows[0].item_id;
 
-        // 2. Update Claim Status and Reviewer Admin
-        await connection.query(
-            `UPDATE Claim SET claim_status = ?, reviewed_by = ? WHERE claim_id = ?`,
-            [action, reviewerId, id]
-        );
+        await connection.query(`UPDATE Claim SET claim_status = ?, reviewed_by = ? WHERE claim_id = ?`, [
+            action,
+            reviewerId,
+            claimId,
+        ]);
 
-        // 3. If APPROVED: update Item status to 'CLAIMED' and reject conflicting pending claims
         if (action === 'APPROVED') {
-            await connection.query(
-                `UPDATE Item SET item_status = 'CLAIMED' WHERE item_id = ?`,
-                [itemId]
-            );
-
-            // Automatically reject other pending claims for this specific item
+            await connection.query(`UPDATE Item SET item_status = 'CLAIMED' WHERE item_id = ?`, [itemId]);
             await connection.query(
                 `UPDATE Claim SET claim_status = 'REJECTED', reviewed_by = ? 
                  WHERE item_id = ? AND claim_id != ? AND claim_status = 'PENDING'`,
-                [reviewerId, itemId, id]
+                [reviewerId, itemId, claimId]
             );
         }
 
         // --- TCL: COMMIT TRANSACTION ---
         await connection.commit();
 
-        res.json({
+        await recordAudit(db, {
+            entityType: 'Claim',
+            entityId: claimId,
+            action: 'REVIEW',
+            actor: `admin:${reviewerId}`,
+            beforeState: claimRows[0],
+            afterState: { claim_id: claimId, item_id: itemId, claim_status: action, reviewed_by: reviewerId },
+        });
+
+        return res.json({
             success: true,
-            message: `Claim successfully marked as ${action} (Transaction Committed)`
+            message: `Claim successfully marked as ${action} (Transaction Committed)`,
         });
     } catch (error) {
-        // --- TCL: ROLLBACK ON ERROR ---
-        await connection.rollback();
-        console.error('Error reviewing claim, transaction rolled back:', error);
-        res.status(500).json({ success: false, message: 'Transaction rolled back due to error', error: error.message });
+        if (connection) {
+            try {
+                await connection.rollback();
+            } catch {
+                // Ignore rollback errors if transaction had not begun
+            }
+        }
+        logger.error('Error reviewing claim, transaction rolled back', { error: error.message });
+        return res.status(500).json({
+            success: false,
+            message: 'Transaction rolled back due to error',
+            error: error.message,
+        });
     } finally {
-        connection.release();
+        if (connection) {
+            connection.release();
+        }
     }
 };
-

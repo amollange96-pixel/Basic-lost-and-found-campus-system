@@ -1,0 +1,207 @@
+name: Smart Campus CI/CD Pipeline
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  packages: write
+  security-events: write
+
+jobs:
+  quality-and-tests:
+    name: Lint, Format, Unit Tests & DataOps Verification
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run ESLint
+        run: npm run lint
+
+      - name: Check Prettier formatting
+        run: npm run format:check
+
+      - name: Run Jest & Supertest suite with coverage
+        env:
+          NODE_NO_WARNINGS: "1"
+        run: npm run test:coverage
+
+      - name: Verify DataOps Migrations, ETVL, Quality Check & Backup (SQLite)
+        env:
+          NODE_NO_WARNINGS: "1"
+          DB_CLIENT: sqlite
+          SQLITE_DB_PATH: /tmp/ci_campus.sqlite3
+          BACKUP_DIR: /tmp/ci_backups
+        run: |
+          npm run db:migrate
+          npm run dataops:etl
+          npm run dataops:quality
+          npm run db:backup
+
+      - name: Upload test coverage & DataOps report artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-reports
+          path: |
+            coverage/
+            reports/
+
+  mysql-integration:
+    name: MySQL 8.0 Integration & DataOps Smoke Test
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: root_ci_password
+          MYSQL_DATABASE: campus_lost_found
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h localhost -u root -proot_ci_password"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run migrations & DataOps pipeline against MySQL 8.0
+        env:
+          DB_CLIENT: mysql
+          DB_HOST: 127.0.0.1
+          DB_PORT: 3306
+          DB_USER: root
+          DB_PASSWORD: root_ci_password
+          DB_NAME: campus_lost_found
+        run: |
+          npm run db:migrate
+          npm run db:migrate:status
+          npm run dataops:etl
+          npm run dataops:quality
+          npm run db:backup
+
+      - name: Run Supertest API & DataOps integration tests against MySQL 8.0
+        env:
+          DB_CLIENT: mysql
+          DB_HOST: 127.0.0.1
+          DB_PORT: 3306
+          DB_USER: root
+          DB_PASSWORD: root_ci_password
+          DB_NAME: campus_lost_found
+        run: |
+          node -e "
+            const request = require('supertest');
+            const app = require('./backend/app');
+            const db = require('./backend/db');
+            (async () => {
+              const health = await request(app).get('/api/health');
+              if (health.status !== 200 || health.body.database.dialect !== 'mysql') {
+                throw new Error('MySQL health check failed: ' + JSON.stringify(health.body));
+              }
+              const items = await request(app).get('/api/items');
+              if (items.status !== 200 || items.body.count < 20) {
+                throw new Error('Expected seeded MySQL items, got: ' + items.body.count);
+              }
+              const metrics = await request(app).get('/metrics');
+              if (metrics.status !== 200 || !metrics.text.includes('db_health_status')) {
+                throw new Error('Prometheus metrics check failed');
+              }
+              console.log('MySQL integration verified:', health.body.database, 'items:', items.body.count);
+              await db.closePool();
+            })().catch((err) => { console.error(err); process.exit(1); });
+          "
+
+  security-scan:
+    name: Dependency & Container Security Scan
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run npm dependency audit (high/critical)
+        run: npm audit --audit-level=high
+
+      - name: Build Docker image for vulnerability scan
+        run: docker build -t campus-lost-found:scan .
+
+      - name: Run Trivy vulnerability scanner on Docker image
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: campus-lost-found:scan
+          format: table
+          exit-code: "1"
+          ignore-unfixed: true
+          severity: CRITICAL
+
+  docker-build-and-deploy:
+    name: Build, Smoke-Test & Publish Production Image
+    needs: [quality-and-tests, mysql-integration, security-scan]
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata tags
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=raw,value=latest
+            type=sha,prefix=sha-
+
+      - name: Build and push production Docker image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Verify Docker Compose production stack configuration
+        run: docker compose -f docker-compose.yml -f docker-compose.prod.yml config -q

@@ -8,4 +8,3 @@ router.post('/', claimController.createClaim);
 router.put('/:id/review', claimController.reviewClaim);
 
 module.exports = router;
-

@@ -1,44 +1,55 @@
-const express = require('express');
-const cors = require('cors');
 const path = require('path');
 require('dotenv').config({ path: path.join(__dirname, '..', '.env') });
 
-const itemsRouter = require('./routes/items');
-const claimsRouter = require('./routes/claims');
-const dashboardRouter = require('./routes/dashboard');
+const app = require('./app');
+const db = require('./db');
+const { runMigrations } = require('./dataops/migrator');
+const { runQualityCheck } = require('./dataops/qualityChecker');
+const { logger } = require('./utils/logger');
 
-const app = express();
-const PORT = process.env.PORT || 5000;
+const PORT = parseInt(process.env.PORT, 10) || 5000;
 
-// Middleware
-app.use(cors());
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+async function bootstrap() {
+    const dbCheck = await db.testConnection();
+    if (!dbCheck.ok) {
+        logger.warn('Database not yet reachable at startup; retrying migrations on next check', {
+            dialect: dbCheck.dialect,
+            error: dbCheck.error,
+        });
+    } else if (process.env.AUTO_MIGRATE !== 'false') {
+        try {
+            const result = await runMigrations(db);
+            logger.info('Database migrations verified', result);
+            await runQualityCheck(db, { persist: true, writeFiles: false });
+        } catch (err) {
+            logger.error('Startup migration or quality check failed', { error: err.message });
+        }
+    }
 
-// Serve frontend static files
-app.use(express.static(path.join(__dirname, '..', 'frontend')));
+    const server = app.listen(PORT, () => {
+        logger.info('Campus Lost & Found server started', {
+            port: PORT,
+            url: `http://localhost:${PORT}`,
+            dialect: db.getDialect(),
+            environment: process.env.NODE_ENV || 'development',
+        });
+    });
 
-// API Routes
-app.use('/api/items', itemsRouter);
-app.use('/api/claims', claimsRouter);
-app.use('/api/dashboard', dashboardRouter);
+    const shutdown = async (signal) => {
+        logger.info(`Received ${signal}, shutting down gracefully...`);
+        server.close(async () => {
+            await db.closePool();
+            logger.info('HTTP server and database pool closed cleanly');
+            process.exit(0);
+        });
+        setTimeout(() => {
+            logger.error('Forced shutdown after timeout');
+            process.exit(1);
+        }, 10000).unref();
+    };
 
-// Health check endpoint
-app.get('/api/health', (req, res) => {
-    res.json({ status: 'Online', timestamp: new Date() });
-});
+    process.on('SIGINT', () => shutdown('SIGINT'));
+    process.on('SIGTERM', () => shutdown('SIGTERM'));
+}
 
-// Fallback for SPA routing to frontend index
-app.get('*', (req, res) => {
-    res.sendFile(path.join(__dirname, '..', 'frontend', 'index.html'));
-});
-
-// Start Server
-app.listen(PORT, () => {
-    console.log(`====================================================`);
-    console.log(`🚀 Campus Lost & Found System Server is running!`);
-    console.log(`📡 URL: http://localhost:${PORT}`);
-    console.log(`📂 Database: MySQL (port ${process.env.DB_PORT || 3306})`);
-    console.log(`====================================================`);
-});
-
+bootstrap();

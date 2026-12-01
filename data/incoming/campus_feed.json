@@ -1,0 +1,32 @@
+{
+  "feed_name": "campus_security_daily_intake",
+  "records": [
+    {
+      "title": "  Sony   WH-1000XM4   Silver Headphones  ",
+      "description": "Found near reading room study cubicle 4 with black carrying pouch.",
+      "category": "electronics",
+      "item_type": "found",
+      "report_date": "2026-11-25",
+      "student_email": "diya.patel@campus.edu",
+      "location_name": "Central Library Reading Hall"
+    },
+    {
+      "title": "University Bus Smart Pass - Mechanical Dept",
+      "description": "Blue laminated campus shuttle pass dropped near workshop gate.",
+      "category": "id card",
+      "item_type": "FOUND",
+      "report_date": "2026-11-26",
+      "student_id": 3,
+      "location_id": 6
+    },
+    {
+      "title": "X",
+      "description": "Too short title to pass ETL validation - should be quarantined",
+      "category": "InvalidCategory",
+      "item_type": "LOST",
+      "report_date": "not-a-date",
+      "student_id": 9999,
+      "location_id": 1
+    }
+  ]
+}

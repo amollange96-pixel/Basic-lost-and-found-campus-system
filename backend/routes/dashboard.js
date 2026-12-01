@@ -1,6 +1,7 @@
 const express = require('express');
 const router = express.Router();
 const db = require('../db');
+const { logger } = require('../utils/logger');
 
 // GET /api/dashboard - Returns aggregate statistics and recent items
 router.get('/', async (req, res) => {
@@ -61,16 +62,19 @@ router.get('/', async (req, res) => {
                 openItems: counts[0].open_items || 0,
                 claimedItems: counts[0].claimed_items || 0,
                 pendingClaims: claimCounts[0].pending_claims || 0,
-                totalClaims: claimCounts[0].total_claims || 0
+                totalClaims: claimCounts[0].total_claims || 0,
             },
             categoryStats,
-            recentItems
+            recentItems,
         });
     } catch (error) {
-        console.error('Error fetching dashboard stats:', error);
-        res.status(500).json({ success: false, message: 'Database error fetching dashboard stats', error: error.message });
+        logger.error('Error fetching dashboard stats', { error: error.message });
+        res.status(500).json({
+            success: false,
+            message: 'Database error fetching dashboard stats',
+            error: error.message,
+        });
     }
 });
 
 module.exports = router;
-

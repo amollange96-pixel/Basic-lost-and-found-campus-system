@@ -60,6 +60,7 @@ async function loadClaims() {
     } catch {
         let filtered = SAMPLE_CLAIMS;
         if (status !== 'ALL') filtered = filtered.filter(c => c.claim_status === status);
+        if (studentId) filtered = filtered.filter(c => String(c.student_id || '') === String(studentId));
         renderClaims(filtered);
     }
 }

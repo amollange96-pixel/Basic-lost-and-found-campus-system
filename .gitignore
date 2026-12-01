@@ -1,8 +1,22 @@
 # Environment variables
 .env
+.env.local
+.env.*.local
 
 # Dependencies
 node_modules/
+
+# Logs, Backups, Coverage & Generated Reports
+logs/
+backups/
+coverage/
+reports/
+*.log
+
+# SQLite WAL / temp files (keep main database/campus_lost_found.sqlite3 intact if tracked)
+database/*.sqlite3-wal
+database/*.sqlite3-shm
+database/*.sqlite3-journal
 
 # Python
 __pycache__/

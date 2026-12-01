@@ -1,0 +1,7 @@
+node_modules/
+coverage/
+logs/
+backups/
+reports/
+database/*.sqlite3*
+frontend/
