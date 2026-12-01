@@ -71,10 +71,11 @@ jobs:
         ports:
           - 3306:3306
         options: >-
-          --health-cmd="mysqladmin ping -h localhost -u root -proot_ci_password"
+          --health-cmd="mysqladmin ping -h 127.0.0.1 --protocol=tcp -u root -proot_ci_password"
           --health-interval=10s
           --health-timeout=5s
-          --health-retries=10
+          --health-retries=15
+          --health-start-period=20s
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -87,6 +88,32 @@ jobs:
 
       - name: Install dependencies
         run: npm ci
+
+      - name: Wait for MySQL 8.0 TCP readiness
+        env:
+          DB_CLIENT: mysql
+          DB_HOST: 127.0.0.1
+          DB_PORT: 3306
+          DB_USER: root
+          DB_PASSWORD: root_ci_password
+          DB_NAME: campus_lost_found
+        run: |
+          node -e "
+            const db = require('./backend/db');
+            (async () => {
+              for (let i = 1; i <= 20; i++) {
+                const res = await db.testConnection();
+                if (res.ok) {
+                  console.log('MySQL ready on attempt', i);
+                  await db.closePool();
+                  process.exit(0);
+                }
+                console.log('Waiting for MySQL...', i, res.error);
+                await new Promise((r) => setTimeout(r, 2000));
+              }
+              process.exit(1);
+            })();
+          "
 
       - name: Run migrations & DataOps pipeline against MySQL 8.0
         env:
@@ -157,7 +184,7 @@ jobs:
         run: docker build -t campus-lost-found:scan .
 
       - name: Run Trivy vulnerability scanner on Docker image
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: campus-lost-found:scan
           format: table
