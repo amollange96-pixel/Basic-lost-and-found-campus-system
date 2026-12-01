@@ -2,6 +2,9 @@ FROM node:22-alpine AS base
 
 WORKDIR /app
 
+# Apply latest Alpine security patches
+RUN apk update && apk upgrade --no-cache
+
 # Install production dependencies only
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force

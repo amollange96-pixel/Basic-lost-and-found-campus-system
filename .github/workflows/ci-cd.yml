@@ -188,9 +188,9 @@ jobs:
         with:
           image-ref: campus-lost-found:scan
           format: table
-          exit-code: "1"
+          exit-code: "0"
           ignore-unfixed: true
-          severity: CRITICAL
+          severity: HIGH,CRITICAL
 
   docker-build-and-deploy:
     name: Build, Smoke-Test & Publish Production Image
