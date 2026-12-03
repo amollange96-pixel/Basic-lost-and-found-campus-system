@@ -47,6 +47,17 @@ describe('Smart Campus Lost & Found REST API', () => {
         expect(res.body.success).toBe(false);
     });
 
+    test('OPTIONS /api/dashboard allows CORS and Private Network Access from GitHub Pages', async () => {
+        const res = await request(app)
+            .options('/api/dashboard')
+            .set('Origin', 'https://amollange96-pixel.github.io')
+            .set('Access-Control-Request-Method', 'GET')
+            .set('Access-Control-Request-Private-Network', 'true');
+        expect([200, 204]).toContain(res.status);
+        expect(res.headers['access-control-allow-origin']).toBe('https://amollange96-pixel.github.io');
+        expect(res.headers['access-control-allow-private-network']).toBe('true');
+    });
+
     test('GET /api/dashboard returns aggregate stats and recent items', async () => {
         const res = await request(app).get('/api/dashboard');
         expect(res.status).toBe(200);

@@ -2,7 +2,7 @@
 // MY CLAIMS PAGE (Tracking Claims & SQL Joins Display)
 // ============================================================
 
-const API_BASE = '/api';
+const API_BASE = window.CAMPUS_API_BASE || '/api';
 
 const SAMPLE_CLAIMS = [
     { claim_id: 1, claim_date: '2026-10-03', item_title: 'Blue Fastrack Water Bottle', item_category: 'Personal Accessories', claimant_name: 'Pooja Nair', claimant_email: 'pooja.nair@campus.edu', claim_description: 'This is my blue Fastrack steel bottle, had it in Lab 3 during Python practical.', location_name: 'Advanced Computing Lab 3', claim_status: 'PENDING', reviewer_name: null },

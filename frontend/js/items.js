@@ -2,7 +2,7 @@
 // ITEMS MANAGEMENT (Report, Browse, Filter, Claim)
 // ============================================================
 
-const API_BASE = '/api';
+const API_BASE = window.CAMPUS_API_BASE || '/api';
 
 // Fallback metadata for dropdowns if backend is disconnected
 const SAMPLE_LOCATIONS = [

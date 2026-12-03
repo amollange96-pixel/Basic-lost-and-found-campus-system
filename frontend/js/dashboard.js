@@ -2,7 +2,7 @@
 // DASHBOARD LOGIC (Live API with Demo Fallback)
 // ============================================================
 
-const API_BASE = '/api';
+const API_BASE = window.CAMPUS_API_BASE || '/api';
 
 // Fallback initial data in case the backend server is not currently running
 const FALLBACK_DASHBOARD = {

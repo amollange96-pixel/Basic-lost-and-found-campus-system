@@ -2,7 +2,7 @@
 // ADMIN PORTAL LOGIC (TCL Verification & Item Management)
 // ============================================================
 
-const API_BASE = '/api';
+const API_BASE = window.CAMPUS_API_BASE || '/api';
 
 let adminClaims = [
     { claim_id: 1, item_id: 2, claim_date: '2026-10-03', item_title: 'Blue Fastrack Water Bottle', item_category: 'Personal Accessories', claimant_name: 'Pooja Nair', claimant_email: 'pooja.nair@campus.edu', claim_description: 'This is my blue Fastrack steel bottle, had it in Lab 3 during Python practical.', item_status: 'OPEN' },
