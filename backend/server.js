@@ -33,6 +33,17 @@ async function bootstrap() {
             dialect: db.getDialect(),
             environment: process.env.NODE_ENV || 'development',
         });
+        if (process.env.NODE_ENV !== 'test') {
+            console.log('====================================================');
+            console.log(`Campus Lost & Found Backend Online`);
+            console.log(`Local App / API:  http://localhost:${PORT}`);
+            console.log(`Health Check:     http://localhost:${PORT}/api/health`);
+            console.log(`Metrics:          http://localhost:${PORT}/metrics`);
+            console.log(
+                `GitHub Pages UI:  https://amollange96-pixel.github.io/Basic-lost-and-found-campus-system/`
+            );
+            console.log('====================================================');
+        }
     });
 
     const shutdown = async (signal) => {
